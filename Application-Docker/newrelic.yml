@@ -1,0 +1,69 @@
+# New Relic Configuration File
+app_name: ${APP_NAME:Java Spring Boot Application}
+license_key: ${NEW_RELIC_LICENSE_KEY}
+agent_enabled: ${NEW_RELIC_AGENT_ENABLED:true}
+
+# Logging configuration
+common: &default_settings
+  log_level: ${NEW_RELIC_LOG_LEVEL:INFO}
+  log_file_path: logs/newrelic.log
+  log_limit_in_kbytes: 0
+
+# Transaction tracer settings
+transaction_tracer:
+  enabled: ${NEW_RELIC_TRANSACTION_TRACER_ENABLED:true}
+  transaction_threshold: ${NEW_RELIC_TRANSACTION_THRESHOLD:0.5}
+  record_sql: ${NEW_RELIC_RECORD_SQL:obfuscated}
+  stack_trace_threshold: 0.500
+
+# Error collector settings
+error_collector:
+  enabled: ${NEW_RELIC_ERROR_COLLECTOR_ENABLED:true}
+  max_samples_stored: ${NEW_RELIC_MAX_ERROR_SAMPLES:100}
+  ignore_status_codes: 404
+
+# Browser monitoring (RUM)
+browser_monitoring:
+  enabled: ${NEW_RELIC_BROWSER_MONITORING_ENABLED:true}
+  auto_instrument: ${NEW_RELIC_BROWSER_AUTO_INSTRUMENT:true}
+
+# Thread profiler settings
+thread_profiler:
+  enabled: ${NEW_RELIC_THREAD_PROFILER_ENABLED:true}
+
+# Distributed tracing settings
+distributed_tracing:
+  enabled: ${NEW_RELIC_DISTRIBUTED_TRACING_ENABLED:true}
+
+# Custom attributes configuration
+attributes:
+  enabled: ${NEW_RELIC_ATTRIBUTES_ENABLED:true}
+  include:
+    - "request.parameters.*"
+    - "request.headers.*"
+    - "response.headers.*"
+  exclude:
+    - "request.parameters.password"
+    - "request.parameters.secret"
+    - "request.parameters.token"
+    - "request.headers.authorization"
+
+# Labels for organizing applications
+labels: ${NEW_RELIC_LABELS:environment:${NEW_RELIC_ENVIRONMENT:production};service:malai}
+
+# Application logging settings
+application_logging:
+  enabled: ${NEW_RELIC_APPLICATION_LOGGING_ENABLED:true}
+  forwarding:
+    enabled: ${NEW_RELIC_LOG_FORWARDING_ENABLED:false}
+    max_samples_stored: 10000
+  local_decorating:
+    enabled: ${NEW_RELIC_LOG_DECORATING_ENABLED:false}
+
+# Metric settings
+metrics:
+  enabled: ${NEW_RELIC_METRICS_ENABLED:true}
+
+# JVM settings
+jvm:
+  metrics: ${NEW_RELIC_JVM_METRICS_ENABLED:true}

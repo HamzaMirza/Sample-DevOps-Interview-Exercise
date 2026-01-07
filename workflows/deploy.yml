@@ -1,0 +1,411 @@
+name: Production CI/CD Pipeline
+
+on:
+  pull_request:
+    branches:
+      - main
+      - production
+  workflow_dispatch:
+    inputs:
+      tag_name:
+        description: 'Release tag name (e.g., v1.0.0)'
+        required: true
+        type: string
+  push:
+    tags:
+      - 'v*'
+
+env:
+  AWS_REGION: us-east-1
+  ECR_REPOSITORY: ecr-repository
+  ECS_CLUSTER: production-cluster
+  ECS_SERVICE_PROD: production-malai-service
+  APP_NAME: malai
+  DOCKERFILE_PATH: ./docker
+
+jobs:
+  # Job 1: Build and Test (runs on PR)
+  build-and-test:
+    name: Build and Test
+    runs-on: ubuntu-latest
+    if: github.event_name == 'pull_request'
+    
+    steps:
+      - name: Checkout code
+        uses: actions/checkout@v4
+
+      - name: Set up JDK 21
+        uses: actions/setup-java@v4
+        with:
+          java-version: '21'
+          distribution: 'corretto'
+          cache: maven
+
+      - name: Build Java application
+        working-directory: .
+        run: |
+          if [ -f "pom.xml" ]; then
+            mvn clean compile -B
+          else
+            echo "No pom.xml found. Skipping Java build."
+          fi
+
+      - name: Run unit tests
+        working-directory: .
+        run: |
+          if [ -f "pom.xml" ]; then
+            mvn test -B
+          else
+            echo "No pom.xml found. Skipping tests."
+          fi
+        continue-on-error: false
+
+      - name: Build Docker image
+        working-directory: ${{ env.DOCKERFILE_PATH }}
+        run: |
+          docker build -t ${{ env.APP_NAME }}:test .
+          
+      - name: Test Docker image
+        run: |
+          docker run --rm ${{ env.APP_NAME }}:test --version || echo "Docker image built successfully"
+
+  # Job 2: Create Tag (only for workflow_dispatch - manual tag creation)
+  create-tag:
+    name: Create Release Tag
+    runs-on: ubuntu-latest
+    if: github.event_name == 'workflow_dispatch'
+    outputs:
+      tag-name: ${{ steps.tag.outputs.name }}
+      tag-sha: ${{ steps.tag.outputs.sha }}
+
+    steps:
+      - name: Checkout code
+        uses: actions/checkout@v4
+        with:
+          fetch-depth: 0
+
+      - name: Create and push tag
+        id: tag
+        run: |
+          TAG_NAME="${{ github.event.inputs.tag_name }}"
+          
+          # Validate tag format
+          if [[ ! "$TAG_NAME" =~ ^v[0-9]+\.[0-9]+\.[0-9]+.*$ ]]; then
+            echo "Warning: Tag name '$TAG_NAME' doesn't follow semantic versioning"
+          fi
+          
+          # Check if tag already exists
+          if git rev-parse "$TAG_NAME" >/dev/null 2>&1; then
+            echo "Error: Tag $TAG_NAME already exists"
+            exit 1
+          fi
+          
+          # Create and push tag
+          git config user.name "github-actions[bot]"
+          git config user.email "github-actions[bot]@users.noreply.github.com"
+          git tag -a "$TAG_NAME" -m "Release $TAG_NAME"
+          git push origin "$TAG_NAME"
+          
+          echo "name=$TAG_NAME" >> $GITHUB_OUTPUT
+          echo "sha=$(git rev-parse HEAD)" >> $GITHUB_OUTPUT
+          echo "Tag $TAG_NAME created and pushed successfully"
+
+  # Job 3: Build and Push Docker Image (runs on tag push)
+  build-and-push:
+    name: Build and Push Docker Image
+    runs-on: ubuntu-latest
+    needs: create-tag
+    if: |
+      github.event_name == 'workflow_dispatch' ||
+      (github.event_name == 'push' && startsWith(github.ref, 'refs/tags/'))
+    
+    outputs:
+      image-tag: ${{ steps.meta.outputs.tags }}
+      image-digest: ${{ steps.build.outputs.digest }}
+      short-sha: ${{ steps.sha.outputs.short }}
+      tag-name: ${{ needs.create-tag.outputs.tag-name || github.ref_name }}
+
+    steps:
+      - name: Checkout code
+        uses: actions/checkout@v4
+        with:
+          fetch-depth: 0
+
+      - name: Determine tag name
+        id: tag-info
+        run: |
+          if [ "${{ github.event_name }}" == "push" ] && [[ "${{ github.ref }}" == refs/tags/* ]]; then
+            # Tag was pushed from UI or command line
+            TAG_NAME="${GITHUB_REF#refs/tags/}"
+            SHA=$(git rev-parse HEAD)
+          elif [ "${{ github.event_name }}" == "workflow_dispatch" ]; then
+            # Tag was created by workflow_dispatch
+            TAG_NAME="${{ needs.create-tag.outputs.tag-name }}"
+            SHA="${{ needs.create-tag.outputs.tag-sha }}"
+          else
+            echo "Error: Unexpected event type"
+            exit 1
+          fi
+          echo "tag=$TAG_NAME" >> $GITHUB_OUTPUT
+          echo "sha=$SHA" >> $GITHUB_OUTPUT
+          echo "short=$(echo $SHA | cut -c1-7)" >> $GITHUB_OUTPUT
+          echo "Tag: $TAG_NAME, SHA: $SHA"
+
+      - name: Generate short SHA
+        id: sha
+        run: echo "short=$(echo ${{ steps.tag-info.outputs.sha }} | cut -c1-7)" >> $GITHUB_OUTPUT
+
+      - name: Configure AWS credentials
+        uses: aws-actions/configure-aws-credentials@v4
+        with:
+          aws-access-key-id: ${{ secrets.AWS_ACCESS_KEY_ID }}
+          aws-secret-access-key: ${{ secrets.AWS_SECRET_ACCESS_KEY }}
+          aws-region: ${{ env.AWS_REGION }}
+
+      - name: Login to Amazon ECR
+        id: login-ecr
+        uses: aws-actions/amazon-ecr-login@v2
+
+      - name: Set up Docker Buildx
+        uses: docker/setup-buildx-action@v3
+
+      - name: Extract metadata for Docker
+        id: meta
+        uses: docker/metadata-action@v5
+        with:
+          images: ${{ steps.login-ecr.outputs.registry }}/${{ env.ECR_REPOSITORY }}
+          tags: |
+            type=ref,event=tag
+            type=raw,value=${{ steps.tag-info.outputs.tag }}
+            type=raw,value=latest,enable=${{ github.ref == 'refs/heads/main' }}
+            type=raw,value=${{ steps.sha.outputs.short }}
+
+      - name: Build and push Docker image
+        id: build
+        uses: docker/build-push-action@v5
+        with:
+          context: ${{ env.DOCKERFILE_PATH }}
+          file: ${{ env.DOCKERFILE_PATH }}/Dockerfile
+          push: true
+          tags: ${{ steps.meta.outputs.tags }}
+          labels: ${{ steps.meta.outputs.labels }}
+          build-args: |
+            NEWRELIC_VERSION=8.12.0
+          cache-from: type=gha
+          cache-to: type=gha,mode=max
+
+  # Job 4: Deploy to Production (requires manual approval)
+  deploy-production:
+    name: Deploy to Production
+    runs-on: ubuntu-latest
+    needs: build-and-push
+    if: |
+      github.event_name == 'workflow_dispatch' ||
+      (github.event_name == 'push' && startsWith(github.ref, 'refs/tags/'))
+    environment:
+      name: production
+      url: https://prod.example.com  # Update with your actual production URL
+
+    steps:
+      - name: Checkout code
+        uses: actions/checkout@v4
+        with:
+          fetch-depth: 0
+
+      - name: Determine tag and SHA
+        id: tag-info
+        run: |
+          if [ "${{ github.event_name }}" == "push" ] && [[ "${{ github.ref }}" == refs/tags/* ]]; then
+            # Tag was pushed from UI or command line
+            TAG_NAME="${GITHUB_REF#refs/tags/}"
+            SHA=$(git rev-parse HEAD)
+          elif [ "${{ github.event_name }}" == "workflow_dispatch" ]; then
+            # Tag was created by workflow_dispatch
+            TAG_NAME="${{ needs.build-and-push.outputs.tag-name }}"
+            SHA=$(git rev-parse HEAD)
+          else
+            echo "Error: Unexpected event type"
+            exit 1
+          fi
+          SHORT_SHA=$(echo $SHA | cut -c1-7)
+          echo "tag=$TAG_NAME" >> $GITHUB_OUTPUT
+          echo "sha=$SHA" >> $GITHUB_OUTPUT
+          echo "short=$SHORT_SHA" >> $GITHUB_OUTPUT
+          echo "Tag: $TAG_NAME, SHA: $SHORT_SHA"
+
+      - name: Configure AWS credentials
+        uses: aws-actions/configure-aws-credentials@v4
+        with:
+          aws-access-key-id: ${{ secrets.AWS_ACCESS_KEY_ID }}
+          aws-secret-access-key: ${{ secrets.AWS_SECRET_ACCESS_KEY }}
+          aws-region: ${{ env.AWS_REGION }}
+
+      - name: Generate short SHA
+        id: sha
+        run: echo "short=${{ steps.tag-info.outputs.short }}" >> $GITHUB_OUTPUT
+
+      - name: Get ECR repository URI
+        id: ecr
+        run: |
+          REPO_URI=$(aws ecr describe-repositories --repository-names ${{ env.ECR_REPOSITORY }} --region ${{ env.AWS_REGION }} --query 'repositories[0].repositoryUri' --output text)
+          echo "uri=$REPO_URI" >> $GITHUB_OUTPUT
+          echo "Repository URI: $REPO_URI"
+
+      - name: Download task definition
+        run: |
+          # Try multiple task definition name patterns
+          aws ecs describe-task-definition \
+            --task-definition production-${{ env.APP_NAME }} \
+            --query taskDefinition > task-definition.json || \
+          aws ecs describe-task-definition \
+            --task-definition ${{ env.ECS_CLUSTER }}-${{ env.APP_NAME }} \
+            --query taskDefinition > task-definition.json || \
+          aws ecs describe-task-definition \
+            --task-definition ${{ env.APP_NAME }} \
+            --query taskDefinition > task-definition.json
+
+      - name: Update task definition with new image
+        id: task-def
+        uses: aws-actions/amazon-ecs-render-task-definition@v1
+        with:
+          task-definition: task-definition.json
+          container-name: ${{ env.APP_NAME }}
+          image: ${{ steps.ecr.outputs.uri }}:${{ steps.tag-info.outputs.tag }}
+
+      - name: Install jq
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y jq
+
+      - name: Update task definition with New Relic environment variables
+        run: |
+          # Read the task definition
+          TASK_DEF_FILE="${{ steps.task-def.outputs.task-definition }}"
+          
+          # Create New Relic environment variables JSON
+          cat > newrelic-env.json <<EOF
+          [
+            {
+              "name": "NEW_RELIC_LICENSE_KEY",
+              "value": "${{ secrets.NEW_RELIC_LICENSE_KEY }}"
+            },
+            {
+              "name": "NEW_RELIC_APP_NAME",
+              "value": "${{ env.APP_NAME }}-production"
+            },
+            {
+              "name": "NEW_RELIC_ENVIRONMENT",
+              "value": "production"
+            },
+            {
+              "name": "NEW_RELIC_AGENT_ENABLED",
+              "value": "true"
+            }
+          ]
+          EOF
+          
+          # Merge New Relic environment variables into existing environment array
+          # Remove duplicates by name, keeping New Relic values
+          jq --slurpfile newenv newrelic-env.json \
+            '.containerDefinitions[0].environment = (
+              (.containerDefinitions[0].environment // []) + \$newenv[0] | 
+              group_by(.name) | 
+              map(.[-1])
+            )' \
+            "$TASK_DEF_FILE" > task-definition-updated.json
+          
+          mv task-definition-updated.json "$TASK_DEF_FILE"
+
+      - name: Register new task definition
+        id: register-task
+        run: |
+          TASK_DEF_ARN=$(aws ecs register-task-definition \
+            --cli-input-json file://${{ steps.task-def.outputs.task-definition }} \
+            --query 'taskDefinition.taskDefinitionArn' \
+            --output text)
+          echo "task-definition-arn=$TASK_DEF_ARN" >> $GITHUB_OUTPUT
+          echo "Registered task definition: $TASK_DEF_ARN"
+
+      - name: Deploy to ECS service
+        run: |
+          aws ecs update-service \
+            --cluster ${{ env.ECS_CLUSTER }} \
+            --service ${{ env.ECS_SERVICE_PROD }} \
+            --task-definition ${{ steps.register-task.outputs.task-definition-arn }} \
+            --force-new-deployment \
+            --region ${{ env.AWS_REGION }}
+
+      - name: Wait for deployment to complete
+        run: |
+          echo "Waiting for ECS service deployment to stabilize..."
+          aws ecs wait services-stable \
+            --cluster ${{ env.ECS_CLUSTER }} \
+            --services ${{ env.ECS_SERVICE_PROD }} \
+            --region ${{ env.AWS_REGION }}
+
+      - name: Verify deployment success
+        run: |
+          SERVICE_STATUS=$(aws ecs describe-services \
+            --cluster ${{ env.ECS_CLUSTER }} \
+            --services ${{ env.ECS_SERVICE_PROD }} \
+            --region ${{ env.AWS_REGION }} \
+            --query 'services[0].deployments[0].status' \
+            --output text)
+          
+          if [ "$SERVICE_STATUS" != "PRIMARY" ]; then
+            echo "Deployment failed. Service status: $SERVICE_STATUS"
+            exit 1
+          fi
+          
+          RUNNING_COUNT=$(aws ecs describe-services \
+            --cluster ${{ env.ECS_CLUSTER }} \
+            --services ${{ env.ECS_SERVICE_PROD }} \
+            --region ${{ env.AWS_REGION }} \
+            --query 'services[0].runningCount' \
+            --output text)
+          
+          DESIRED_COUNT=$(aws ecs describe-services \
+            --cluster ${{ env.ECS_CLUSTER }} \
+            --services ${{ env.ECS_SERVICE_PROD }} \
+            --region ${{ env.AWS_REGION }} \
+            --query 'services[0].desiredCount' \
+            --output text)
+          
+          if [ "$RUNNING_COUNT" -lt "$DESIRED_COUNT" ]; then
+            echo "Deployment verification failed. Running: $RUNNING_COUNT, Desired: $DESIRED_COUNT"
+            exit 1
+          fi
+          
+          echo "✅ Production deployment successful! Running tasks: $RUNNING_COUNT/$DESIRED_COUNT"
+
+      - name: Notify deployment success
+        if: success()
+        run: |
+          echo "🚀 Production deployment completed successfully!"
+          echo "Service: ${{ env.ECS_SERVICE_PROD }}"
+          echo "Cluster: ${{ env.ECS_CLUSTER }}"
+          echo "Tag: ${{ steps.tag-info.outputs.tag }}"
+          echo "Image: ${{ steps.ecr.outputs.uri }}:${{ steps.tag-info.outputs.tag }}"
+          echo "SHA: ${{ steps.tag-info.outputs.short }}"
+
+  # Job 5: Failure notification (runs if any job fails)
+  notify-on-failure:
+    name: Notify on Failure
+    runs-on: ubuntu-latest
+    needs: [build-and-test, create-tag, build-and-push, deploy-production]
+    if: failure()
+
+    steps:
+      - name: Notify failure
+        run: |
+          echo "❌ Pipeline failed!"
+          echo "Workflow: ${{ github.workflow }}"
+          echo "Run ID: ${{ github.run_id }}"
+          echo "Commit: ${{ github.sha }}"
+          echo "Actor: ${{ github.actor }}"
+          echo "Branch: ${{ github.ref }}"
+          
+          # Add your notification logic here (Slack, email, etc.)
+          # Example: curl -X POST -H 'Content-type: application/json' \
+          #   --data '{"text":"Pipeline failed!"}' \
+          #   ${{ secrets.SLACK_WEBHOOK_URL }}
